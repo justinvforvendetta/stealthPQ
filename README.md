@@ -1,6 +1,8 @@
 # StealthPQ
 
-**One reusable receiving code. A fresh post-quantum destination for every payment.**
+**Fresh post-quantum destinations, from one receiving key**
+
+
 
 StealthPQ is a standalone C++ library for UTXO wallets. Share a receiving code once, then let senders derive a new ML-DSA-44 payment destination each time they use it. The receiving wallet can discover those payments while syncing, even if it was offline when they were sent.
 
