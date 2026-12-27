@@ -10,7 +10,20 @@
 
 #include <algorithm>
 #include <memory>
+#include <new>
 #include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 namespace stealthpq {
 namespace {
@@ -429,7 +442,7 @@ bool RootId(const SpendingSeed& root, Digest& id)
     return PublicKey(key.get(), public_key) && DestinationId(public_key, id);
 }
 
-bool ValidProfile(const Profile& profile)
+bool HasProfileFields(const Profile& profile)
 {
     return profile.master_public.size() == PACKED_VECTOR_SIZE &&
         profile.registration_id != Digest{} && profile.read_key != Digest{} && profile.spending_root_id != Digest{};
@@ -492,12 +505,109 @@ KeyPtr SpendingKey(const std::string& scope, const Profile& profile, const Spend
     return key;
 }
 
+bool CreatePaymentFromRecord(const std::string& scope, const Digest& read_key, const Digest& registration_id,
+                             const Bytes& registration, Payment& payment, DestinationMapper& map_destination)
+{
+    Digest digest{};
+    if (!ValidScope(scope) || registration.size() != REGISTRATION_SIZE || read_key == Digest{} ||
+        !Hash(registration, digest) || digest != registration_id) return false;
+    Bytes record(registration), plain;
+    if (!CryptRecord(scope, read_key, false, record, plain)) return false;
+
+    const Derivation domains(ScopeLabel(scope));
+    ScanPublicKey scan{};
+    std::copy(plain.begin() + PACKED_VECTOR_SIZE, plain.end(), scan.begin());
+    plain.resize(PACKED_VECTOR_SIZE);
+    Payment candidate;
+    candidate.announcement.resize(ANNOUNCEMENT_SIZE);
+    Bytes public_key;
+    Secret shared;
+    if (!Encapsulate(scan, candidate.announcement, shared.value) ||
+        !ChildPublic(domains, plain, shared, public_key) ||
+        !map_destination(public_key, candidate.destination)) return false;
+    payment = std::move(candidate);
+    return true;
+}
+
+bool BuildProfile(const std::string& scope, const SpendingSeed& root, Profile& candidate, Bytes& record)
+{
+    if (!ValidScope(scope)) return false;
+    const Derivation domains(ScopeLabel(scope));
+    Secret master;
+    PublicVector vector{};
+    if (!RootId(root, candidate.spending_root_id) || !MasterSeed(scope, root, master) ||
+        !DerivePublicVector(master.value, domains.matrix, domains.master, vector) ||
+        RAND_priv_bytes(candidate.scan_seed.data(), candidate.scan_seed.size()) != 1 ||
+        RAND_priv_bytes(candidate.read_key.data(), candidate.read_key.size()) != 1) return false;
+    AppendPacked(candidate.master_public, vector, 23);
+    const auto scan_key = ScanKey(candidate.scan_seed);
+    ScanPublicKey pub{};
+    size_t size = 0;
+    if (!scan_key || EVP_PKEY_get_octet_string_param(scan_key.get(), OSSL_PKEY_PARAM_PUB_KEY,
+                                                     pub.data(), pub.size(), &size) != 1 || size != pub.size()) return false;
+    Bytes plain(candidate.master_public);
+    plain.insert(plain.end(), pub.begin(), pub.end());
+    if (!CryptRecord(scope, candidate.read_key, true, record, plain) ||
+        !Hash(record, candidate.registration_id) || !ValidateProfile(candidate)) return false;
+
+    // Confirm that the installed provider can sign for a destination derived
+    // from the exact record a sender will read.
+    Payment payment;
+    Bytes public_key, signature;
+    const Bytes message{'S', 'P', 'Q', 1};
+    const Bytes context{'S', 'P', 'Q', '-', 'c', 'h', 'e', 'c', 'k'};
+    return CreatePaymentFromRecord(scope, candidate.read_key, candidate.registration_id, record, payment, DestinationId) &&
+        Recognize(scope, candidate, payment, public_key) &&
+        SignPayment(scope, candidate, root, payment, message, context, signature) &&
+        Verify(public_key, message, context, signature);
+}
+
 } // namespace
 
 Profile::~Profile()
 {
     OPENSSL_cleanse(read_key.data(), read_key.size());
     OPENSSL_cleanse(scan_seed.data(), scan_seed.size());
+}
+
+void LockedProfileDeleter::operator()(Profile* profile) const noexcept
+{
+    if (!profile) return;
+    profile->~Profile();
+#if defined(_WIN32)
+    VirtualUnlock(profile, sizeof(Profile));
+    VirtualFree(profile, 0, MEM_RELEASE);
+#elif defined(__unix__) || defined(__APPLE__)
+    munmap(profile, sizeof(Profile));
+#endif
+}
+
+LockedProfile AllocateLockedProfile() noexcept
+{
+    // Use a dedicated mapping so releasing it cannot unlock any other object.
+    void* storage = nullptr;
+#if defined(_WIN32)
+    storage = VirtualAlloc(nullptr, sizeof(Profile), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (storage && !VirtualLock(storage, sizeof(Profile))) {
+        VirtualFree(storage, 0, MEM_RELEASE);
+        return {};
+    }
+#elif defined(__unix__) || defined(__APPLE__)
+    storage = mmap(nullptr, sizeof(Profile), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (storage == MAP_FAILED) return {};
+    if (!storage || mlock(storage, sizeof(Profile)) != 0) {
+        munmap(storage, sizeof(Profile));
+        return {};
+    }
+#endif
+    if (!storage) return {};
+    return LockedProfile(::new (storage) Profile{});
+}
+
+bool ValidateProfile(const Profile& profile)
+{
+    PublicVector master{};
+    return HasProfileFields(profile) && Unpack(profile.master_public, master);
 }
 
 bool DestinationId(const Bytes& public_key, Digest& destination)
@@ -510,46 +620,26 @@ bool DestinationId(const Bytes& public_key, Digest& destination)
 
 bool CreateProfile(const std::string& scope, const SpendingSeed& root, Profile& profile, Bytes& registration)
 {
-    if (!ValidScope(scope)) return false;
-    const Derivation domains(ScopeLabel(scope));
-    Secret master;
-    PublicVector vector{};
     Profile candidate;
-    if (!RootId(root, candidate.spending_root_id) || !MasterSeed(scope, root, master) ||
-        !DerivePublicVector(master.value, domains.matrix, domains.master, vector) ||
-        RAND_priv_bytes(candidate.scan_seed.data(), candidate.scan_seed.size()) != 1 ||
-        RAND_priv_bytes(candidate.read_key.data(), candidate.read_key.size()) != 1) return false;
-    AppendPacked(candidate.master_public, vector, 23);
-    const auto scan_key = ScanKey(candidate.scan_seed);
-    ScanPublicKey pub{};
-    size_t size = 0;
-    if (!scan_key || EVP_PKEY_get_octet_string_param(scan_key.get(), OSSL_PKEY_PARAM_PUB_KEY,
-                                                     pub.data(), pub.size(), &size) != 1 || size != pub.size()) return false;
     Bytes record;
-    Bytes plain(candidate.master_public);
-    plain.insert(plain.end(), pub.begin(), pub.end());
-    if (!CryptRecord(scope, candidate.read_key, true, record, plain) ||
-        !Hash(record, candidate.registration_id) || !ValidProfile(candidate)) return false;
-
-    // Confirm that the installed provider can sign for a destination derived
-    // from the exact record a sender will read.
-    Payment payment;
-    Bytes public_key, signature;
-    const Bytes message{'S', 'P', 'Q', 1};
-    const Bytes context{'S', 'P', 'Q', '-', 'c', 'h', 'e', 'c', 'k'};
-    if (!CreatePayment(scope, {0, candidate.read_key, candidate.registration_id}, record, payment) ||
-        !Recognize(scope, candidate, payment, public_key) ||
-        !SignPayment(scope, candidate, root, payment, message, context, signature) ||
-        !Verify(public_key, message, context, signature)) return false;
-
+    if (!BuildProfile(scope, root, candidate, record)) return false;
     profile = candidate;
     registration = std::move(record);
     return true;
 }
 
+LockedProfile CreateLockedProfile(const std::string& scope, const SpendingSeed& root, Bytes& registration)
+{
+    auto profile = AllocateLockedProfile();
+    Bytes record;
+    if (!profile || !BuildProfile(scope, root, *profile, record)) return {};
+    registration = std::move(record);
+    return profile;
+}
+
 std::string ReceivingCode(const std::string& scope, const Profile& profile, uint32_t lookup_hint)
 {
-    if (!ValidScope(scope) || !ValidProfile(profile)) return {};
+    if (!ValidScope(scope) || !ValidateProfile(profile)) return {};
     Bytes bytes;
     bytes.reserve(PAYLOAD_SIZE);
     for (unsigned int shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<unsigned char>(lookup_hint >> shift));
@@ -590,31 +680,13 @@ bool DecodeRecipient(const std::string& scope, const std::string& code, Recipien
 bool CreatePayment(const std::string& scope, const Recipient& recipient, const Bytes& registration, Payment& payment,
                    DestinationMapper& map_destination)
 {
-    Digest digest{};
-    if (!ValidScope(scope) || registration.size() != REGISTRATION_SIZE || recipient.read_key == Digest{} ||
-        !Hash(registration, digest) || digest != recipient.registration_id) return false;
-    Bytes record(registration), plain;
-    if (!CryptRecord(scope, recipient.read_key, false, record, plain)) return false;
-
-    const Derivation domains(ScopeLabel(scope));
-    ScanPublicKey scan{};
-    std::copy(plain.begin() + PACKED_VECTOR_SIZE, plain.end(), scan.begin());
-    plain.resize(PACKED_VECTOR_SIZE);
-    Payment candidate;
-    candidate.announcement.resize(ANNOUNCEMENT_SIZE);
-    Bytes public_key;
-    Secret shared;
-    if (!Encapsulate(scan, candidate.announcement, shared.value) ||
-        !ChildPublic(domains, plain, shared, public_key) ||
-        !map_destination(public_key, candidate.destination)) return false;
-    payment = std::move(candidate);
-    return true;
+    return CreatePaymentFromRecord(scope, recipient.read_key, recipient.registration_id, registration, payment, map_destination);
 }
 
 bool Recognize(const std::string& scope, const Profile& profile, const Payment& payment, Bytes& public_key,
                DestinationMapper& map_destination)
 {
-    if (!ValidScope(scope) || !ValidProfile(profile) || payment.announcement.size() != ANNOUNCEMENT_SIZE) return false;
+    if (!ValidScope(scope) || !HasProfileFields(profile) || payment.announcement.size() != ANNOUNCEMENT_SIZE) return false;
     const Derivation domains(ScopeLabel(scope));
     Secret shared;
     Bytes candidate;
@@ -630,7 +702,7 @@ bool SignPayment(const std::string& scope, const Profile& profile, const Spendin
                  const Payment& payment, const Bytes& message, const Bytes& context, Bytes& signature,
                  DestinationMapper& map_destination)
 {
-    if (!ValidScope(scope) || !ValidProfile(profile) || payment.announcement.size() != ANNOUNCEMENT_SIZE ||
+    if (!ValidScope(scope) || !HasProfileFields(profile) || payment.announcement.size() != ANNOUNCEMENT_SIZE ||
         context.size() > MAX_CONTEXT_SIZE || message.size() > MAX_MESSAGE_SIZE) return false;
     const auto key = SpendingKey(scope, profile, root, payment, map_destination);
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> signer(EVP_MD_CTX_new(), EVP_MD_CTX_free);

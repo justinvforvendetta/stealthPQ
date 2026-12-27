@@ -73,7 +73,8 @@ target_link_libraries(your_wallet PRIVATE StealthPQ::stealthpq)
 
 | Wallet action | StealthPQ API | Host responsibility |
 | :--- | :--- | :--- |
-| **Create a code** | `CreateProfile`<br>`ReceivingCode` | Persist the scan profile and publish the registration. |
+| **Create a code** | `CreateLockedProfile` or `CreateProfile`<br>`ReceivingCode` | Persist the scan profile and publish the registration. |
+| **Restore a profile** | `AllocateLockedProfile`<br>`ValidateProfile` | Authenticate and decode the stored fields before enabling scanning. |
 | **Send a payment** | `DecodeRecipient`<br>`CreatePayment` | Resolve the registration, frame the payment output and announcement, and broadcast. |
 | **Detect a payment** | `Recognize` | Supply the destination ID from the actual output and a candidate announcement. |
 | **Spend an output** | `SignPayment`<br>`Verify` | Compute the chain’s signing message and use its native spend format and validation rules. |

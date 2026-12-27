@@ -18,12 +18,19 @@ If the node cannot validate the spend or carry these bytes, identify the concret
 
 1. **Choose a scope.** Use a stable, case-sensitive identifier such as `rufus.main`, `rufus.test`, or `beetcoin.regtest`. Scope length is 1–128 ASCII characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, and `-`. Use the same scope throughout a network and keep it stable for historical payments.
 2. **Bind the destination.** The default `DestinationId` returns SHA-256 of the raw ML-DSA-44 public key. If the host commits to the key differently, pass the same `DestinationMapper` to `CreatePayment`, `Recognize`, and `SignPayment`. The mapper must return the exact 32 bytes the host’s consensus expects. Use the native locking script that validates this mapping.
-3. **Register.** Obtain a 32-byte spending seed from the wallet keystore. Call `CreateProfile` and durably save the receiver profile and registration bytes before broadcasting. Use the same registration bytes when retrying. Resolve the registration by its SHA-256 commitment. Publish and share `ReceivingCode` once the host wallet marks the registration usable.
+3. **Register.** Obtain a 32-byte spending seed from the wallet keystore. Use `CreateLockedProfile` to create a profile in locked memory, or `CreateProfile` for the value-based API. Durably save the receiver profile and registration bytes before broadcasting. Use the same registration bytes when retrying. Resolve the registration by its SHA-256 commitment. Publish and share `ReceivingCode` once the host wallet marks the registration usable.
 4. **Send.** Call `DecodeRecipient`, resolve the raw registration by `registration_id`, and call `CreatePayment`. Put the destination into the native locking output. Carry the announcement bytes together with the payment. A lookup hint may help locate the record and can be ignored.
 5. **Receive.** Parse framed announcements and eligible payment outputs from relevant transactions. Pass the announcement and the destination ID read from the actual output into `Recognize`. Store recognized outputs by outpoint and update their wallet status during reorgs. Run the same recognition path during rescan and restore.
 6. **Spend.** Read the retained announcement and destination for the outpoint, compute the host signing message and context, and call `SignPayment` with the original spending seed. Place the returned signature and the recovered public key in the chain’s native spend format. Verify using the node’s standard transaction validation.
 
 Keep the scan seed, read key, and wallet records linking codes to payments in authenticated, encrypted wallet storage. Back up every profile field and its association with the wallet’s spending seed. Keep the spending seed in the wallet’s keystore. The library’s `Profile` is an in-memory value. Serialize its fields explicitly, since a C++ object dump includes process-specific data.
+
+### Restore a profile
+
+1. Decode the authenticated wallet record directly into the profile fields. When using locked memory, call `AllocateLockedProfile` before decoding, keep the handle alive for as long as the wallet needs the profile, and pass `*profile` to the library.
+2. Require `ValidateProfile` to succeed before publishing the restored profile or installing it for scanning. This checks the required identifiers, read key, and packed master vector. The wallet authenticates the record and restores it under its original scope and spending-seed association.
+
+The locked-profile factories return an empty handle when page locking is unavailable, including when the process reaches its operating-system limit. Handle that outcome through the wallet’s storage policy. A handle protects the inline scan seed and read key while they reside in the profile. Wallet serialization buffers, copies of profile fields, and provider-managed memory have their own lifetimes and protection.
 
 ## Portable wire format
 

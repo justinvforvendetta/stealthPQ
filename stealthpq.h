@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,21 @@ struct Profile {
     ~Profile();
 };
 
+struct LockedProfileDeleter {
+    void operator()(Profile* profile) const noexcept;
+};
+
+// Use the factories below to keep the inline scan seed and read key in locked
+// memory. Destroying the handle wipes both fields and releases the pages.
+using LockedProfile = std::unique_ptr<Profile, LockedProfileDeleter>;
+
+// Allocate an empty profile for direct deserialization. Returns an empty
+// handle if allocation or page locking is unavailable.
+[[nodiscard]] LockedProfile AllocateLockedProfile() noexcept;
+
+// Check required fields and the packed master vector after authenticated restore.
+[[nodiscard]] bool ValidateProfile(const Profile& profile);
+
 struct Recipient {
     std::uint32_t lookup_hint{};
     Digest read_key{};
@@ -55,6 +71,9 @@ bool DestinationId(const Bytes& public_key, Digest& destination);
 // Use a stable application and network identifier as scope on both sides.
 // A lookup hint of zero is valid. Hints are advisory and application-defined.
 bool CreateProfile(const std::string& scope, const SpendingSeed& root, Profile& profile, Bytes& registration);
+// Create a profile directly in locked memory. Leaves registration untouched
+// on failure, including when page locking is unavailable.
+[[nodiscard]] LockedProfile CreateLockedProfile(const std::string& scope, const SpendingSeed& root, Bytes& registration);
 std::string ReceivingCode(const std::string& scope, const Profile& profile, std::uint32_t lookup_hint = 0);
 bool DecodeRecipient(const std::string& scope, const std::string& code, Recipient& recipient);
 bool CreatePayment(const std::string& scope, const Recipient& recipient, const Bytes& registration, Payment& payment,

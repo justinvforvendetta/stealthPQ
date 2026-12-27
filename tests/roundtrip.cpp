@@ -5,6 +5,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -20,7 +21,7 @@ bool ExampleChainDestination(const stealthpq::Bytes& public_key, stealthpq::Dige
     return true;
 }
 
-void RoundTrip()
+void RoundTrip(bool locked)
 {
     using namespace stealthpq;
     const std::string scope = "example.main";
@@ -28,11 +29,21 @@ void RoundTrip()
     SpendingSeed root{}, wrong_root{};
     root.front() = 19;
     wrong_root.front() = 71;
-    Profile profile;
+    Profile ordinary_profile;
+    LockedProfile locked_profile;
     Bytes registration;
-    Require(CreateProfile(scope, root, profile, registration), "create profile");
+    if (locked) {
+        locked_profile = CreateLockedProfile(scope, root, registration);
+        Require(bool(locked_profile), "create profile in locked memory");
+        Bytes prior_registration{42};
+        Require(!CreateLockedProfile("bad scope", root, prior_registration) && prior_registration == Bytes{42},
+                "failed locked creation preserves the previous registration");
+    } else {
+        Require(CreateProfile(scope, root, ordinary_profile, registration), "create profile");
+        Require(!CreateProfile("bad scope", root, ordinary_profile, registration), "reject malformed scope");
+    }
+    const Profile& profile = locked ? *locked_profile : ordinary_profile;
     Require(registration.size() == REGISTRATION_SIZE, "registration record size");
-    Require(!CreateProfile("bad scope", root, profile, registration), "reject malformed scope");
 
     const auto code = ReceivingCode(scope, profile, 0xff203040);
     Require(code.size() == CODE_SIZE && code.rfind(CODE_PREFIX, 0) == 0, "code shape");
@@ -61,13 +72,32 @@ void RoundTrip()
 
     // Restore only the persisted fields. No OpenSSL objects or spending seed
     // are needed to reconstruct the receiver's scan profile.
-    Profile restored;
+    Profile ordinary_restored;
+    auto locked_restored = locked ? AllocateLockedProfile() : LockedProfile{};
+    Require(!locked || bool(locked_restored), "allocate locked profile for restore");
+    Profile& restored = locked ? *locked_restored : ordinary_restored;
+    Require(!ValidateProfile(restored), "reject empty profile");
     restored.spending_root_id = profile.spending_root_id;
     restored.read_key = profile.read_key;
     restored.registration_id = profile.registration_id;
     restored.master_public = profile.master_public;
     restored.scan_seed = profile.scan_seed;
+    locked_profile.reset();
+    Require(ValidateProfile(restored), "validate restored profile");
     Require(ReceivingCode(scope, restored, recipient.lookup_hint) == code, "restore receiving code");
+
+    const auto master_public = restored.master_public;
+    restored.master_public.pop_back();
+    Require(!ValidateProfile(restored), "reject a truncated master vector");
+    restored.master_public = master_public;
+    // The low 23 bits encode the first coefficient. All ones are out of range.
+    restored.master_public[0] = 0xff;
+    restored.master_public[1] = 0xff;
+    restored.master_public[2] |= 0x7f;
+    Require(!ValidateProfile(restored), "reject an out-of-range master coefficient on restore");
+    Require(ReceivingCode(scope, restored).empty(), "reject a receiving code from a malformed profile");
+    restored.master_public = master_public;
+
     Bytes public_key, second_key;
     Require(Recognize(scope, restored, first, public_key), "recognize first payment");
     Require(Recognize(scope, restored, second, second_key), "recognize second payment");
@@ -102,10 +132,15 @@ void RoundTrip()
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    const bool locked = argc == 2 && std::string_view(argv[1]) == "--locked";
+    if (locked && !stealthpq::AllocateLockedProfile()) {
+        std::cout << "Page locking is unavailable in this process\n";
+        return 77;
+    }
     try {
-        RoundTrip();
+        RoundTrip(locked);
     } catch (const std::exception& error) {
         std::cerr << "StealthPQ check failed: " << error.what() << '\n';
         return 1;
